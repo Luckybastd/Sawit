@@ -1,0 +1,125 @@
+{
+  "tipe_model": "multilabel_binary_relevance",
+  "tahun_referensi": 2027,
+  "batas_umur_muda": 6,
+  "atomic_labels": [
+    "N pada Tanaman",
+    "P pada Tanaman",
+    "K pada Tanaman",
+    "Mg pada Tanaman",
+    "Ca pada Tanaman",
+    "B pada Tanaman",
+    "N pada tanah",
+    "P pada tanah",
+    "K pada tanah"
+  ],
+  "kriteria_model_terbaik": "f1_weighted (tie-breaker: accuracy)",
+  "versions": {
+    "python": "3.13.18",
+    "scikit-learn": "1.6.1",
+    "xgboost": "3.4.1",
+    "joblib": "1.6.0",
+    "numpy": "2.4.6",
+    "pandas": "2.2.3"
+  },
+  "tanah": {
+    "GAMBUT": {
+      "features": [
+        "N Daun",
+        "P Daun",
+        "K Daun",
+        "Mg Daun",
+        "Ca Daun",
+        "B Daun",
+        "N Tanah",
+        "P Tanah Tersedia",
+        "K Tanah",
+        "Is_Young"
+      ],
+      "n_features": 10,
+      "scaler_file": "scaler_gambut.joblib",
+      "models": {
+        "xgboost": {
+          "files": {
+            "N pada Tanaman": "xgb_gambut_0.json",
+            "P pada Tanaman": "xgb_gambut_1.json",
+            "K pada Tanaman": "xgb_gambut_2.json",
+            "Mg pada Tanaman": "xgb_gambut_3.json",
+            "Ca pada Tanaman": "xgb_gambut_4.json",
+            "B pada Tanaman": "xgb_gambut_5.json",
+            "N pada tanah": "xgb_gambut_6.json",
+            "P pada tanah": "xgb_gambut_7.json",
+            "K pada tanah": "xgb_gambut_8.json"
+          },
+          "format": "xgboost_json_multilabel",
+          "metrics": {
+            "accuracy": 0.978927,
+            "precision_weighted": 0.988017,
+            "recall_weighted": 0.978927,
+            "f1_weighted": 0.979088
+          }
+        },
+        "adaboost": {
+          "file": "ada_gambut.joblib",
+          "format": "joblib_compress3_multilabel",
+          "metrics": {
+            "accuracy": 0.978927,
+            "precision_weighted": 0.987862,
+            "recall_weighted": 0.978927,
+            "f1_weighted": 0.979045
+          }
+        }
+      },
+      "best_model": "xgboost"
+    },
+    "MINERAL": {
+      "features": [
+        "N Daun",
+        "P Daun",
+        "K Daun",
+        "Mg Daun",
+        "Ca Daun",
+        "B Daun",
+        "N Tanah",
+        "P Tanah Tersedia",
+        "K Tanah",
+        "Is_Young"
+      ],
+      "n_features": 10,
+      "scaler_file": "scaler_mineral.joblib",
+      "models": {
+        "xgboost": {
+          "files": {
+            "N pada Tanaman": "xgb_mineral_0.json",
+            "P pada Tanaman": "xgb_mineral_1.json",
+            "K pada Tanaman": "xgb_mineral_2.json",
+            "Mg pada Tanaman": "xgb_mineral_3.json",
+            "Ca pada Tanaman": "xgb_mineral_4.json",
+            "B pada Tanaman": "xgb_mineral_5.json",
+            "N pada tanah": "xgb_mineral_6.json",
+            "P pada tanah": "xgb_mineral_7.json",
+            "K pada tanah": "xgb_mineral_8.json"
+          },
+          "format": "xgboost_json_multilabel",
+          "metrics": {
+            "accuracy": 0.961752,
+            "precision_weighted": 0.990664,
+            "recall_weighted": 0.961752,
+            "f1_weighted": 0.961693
+          }
+        },
+        "adaboost": {
+          "file": "ada_mineral.joblib",
+          "format": "joblib_compress3_multilabel",
+          "metrics": {
+            "accuracy": 0.961752,
+            "precision_weighted": 0.990349,
+            "recall_weighted": 0.961752,
+            "f1_weighted": 0.961596
+          }
+        }
+      },
+      "best_model": "xgboost"
+    }
+  }
+}
