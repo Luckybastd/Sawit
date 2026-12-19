@@ -10,6 +10,7 @@ import streamlit as st
 import xgboost as xgb
 
 TAHUN_REFERENSI = 2027
+BATAS_UMUR_MUDA_DEFAULT = 6.0
 
 st.set_page_config(
     page_title="NutriPalm Smart",
@@ -146,13 +147,13 @@ def round_quarter(val):
 # =============================================================================
 # KATEGORI HARA & REKOMENDASI DOSIS (EXACT SHEET DATA KOLOM X:BB)
 # =============================================================================
-def kategori_daun(unsur, val, umur):
+def kategori_daun(unsur, val, umur, batas_umur_muda=BATAS_UMUR_MUDA_DEFAULT):
     """Replikasi rumus Excel sheet Data kolom X:AE."""
     if val is None or pd.isna(val):
         return "Kosong"
     v = float(val)
     # Selaras evaluasi Excel: sel umur kosong (<6) bernilai TRUE (muda)
-    muda = True if (umur is None or pd.isna(umur)) else (float(umur) < 6.0)
+    muda = True if (umur is None or pd.isna(umur)) else (float(umur) < float(batas_umur_muda))
 
     if unsur == "N":
         if muda:
@@ -202,7 +203,7 @@ def kategori_tanah(unsur, val):
     return "Kosong"
 
 
-def lengkapi_fitur_blok(data_blok, tahun_ref=TAHUN_REFERENSI):
+def lengkapi_fitur_blok(data_blok, tahun_ref=TAHUN_REFERENSI, batas_umur_muda=BATAS_UMUR_MUDA_DEFAULT):
     row = dict(data_blok)
 
     umur = row.get("Umur Tanaman", np.nan)
@@ -211,7 +212,9 @@ def lengkapi_fitur_blok(data_blok, tahun_ref=TAHUN_REFERENSI):
         row["Umur Tanaman"] = float(tahun_ref) - float(tahun_tanam)
 
     umur_final = row.get("Umur Tanaman", np.nan)
-    row["Is_Young"] = 1 if (umur_final is None or pd.isna(umur_final) or float(umur_final) < 6.0) else 0
+    row["Is_Young"] = (
+        1 if (umur_final is None or pd.isna(umur_final) or float(umur_final) < float(batas_umur_muda)) else 0
+    )
 
     luas = row.get("Luas", np.nan)
     jml_pokok = row.get("Jumlah Pokok", np.nan)
@@ -235,9 +238,13 @@ def lengkapi_fitur_blok(data_blok, tahun_ref=TAHUN_REFERENSI):
     return row
 
 
-def hitung_kesimpulan_dan_dosis_excel(data_blok, tahun_ref=TAHUN_REFERENSI):
+def hitung_kesimpulan_dan_dosis_excel(
+    data_blok,
+    tahun_ref=TAHUN_REFERENSI,
+    batas_umur_muda=BATAS_UMUR_MUDA_DEFAULT,
+):
     """Menghitung ulang seluruh kolom rumus Excel X:BB (kategori, kesimpulan AK, dan 10 pupuk)."""
-    row = lengkapi_fitur_blok(data_blok, tahun_ref=tahun_ref)
+    row = lengkapi_fitur_blok(data_blok, tahun_ref=tahun_ref, batas_umur_muda=batas_umur_muda)
     umur = row.get("Umur Tanaman", np.nan)
     tahun_tanam = row.get("Tahun Tanam", np.nan)
     luas = max(0.0, float(row.get("Luas", 0.0) or 0.0))
@@ -266,7 +273,7 @@ def hitung_kesimpulan_dan_dosis_excel(data_blok, tahun_ref=TAHUN_REFERENSI):
         "Ca": _find_value(row, ["Ca Tanah", "Ca Tanah (cmolc/kg)"]),
     }
 
-    kd = {u: kategori_daun(u, v, umur) for u, v in daun_vals.items()}
+    kd = {u: kategori_daun(u, v, umur, batas_umur_muda=batas_umur_muda) for u, v in daun_vals.items()}
     kt = {u: kategori_tanah(u, v) for u, v in tanah_vals.items()}
 
     # Exact rumus Data!AK (tanpa Cu & Zn daun, tanpa Mg & Ca tanah)
@@ -460,6 +467,9 @@ def hitung_kesimpulan_dan_dosis_excel(data_blok, tahun_ref=TAHUN_REFERENSI):
     }
 
 
+# =============================================================================
+# PEMUATAN ARTEFAK & INFERENSI (MULTI-LABEL & LEGACY SINGLE-LABEL)
+# =============================================================================
 def _pick_key(mapping, candidates):
     if not isinstance(mapping, dict):
         return None
@@ -522,6 +532,288 @@ def _auto_find_file(artifact_dir, jenis_key, all_jenis_keys, pattern, allowed_ex
     return None
 
 
+def _parse_atomic_labels(raw_labels):
+    if not isinstance(raw_labels, list) or not raw_labels:
+        return []
+    parsed = []
+    for item in raw_labels:
+        if isinstance(item, dict):
+            name = _pick_key(item, ("label", "name", "display_name", "target"))
+            parsed.append(" ".join(str(name if name is not None else item).split()))
+        else:
+            parsed.append(" ".join(str(item).split()))
+    return parsed
+
+
+def _format_atomic_label(raw_label):
+    txt = " ".join(str(raw_label).split())
+    if "pada" in txt.lower():
+        return txt
+    norm = re.sub(r"[_\-]+", " ", txt).strip().lower()
+    norm = " ".join(norm.split())
+    mapping = {
+        "n daun": "N pada Tanaman",
+        "p daun": "P pada Tanaman",
+        "k daun": "K pada Tanaman",
+        "mg daun": "Mg pada Tanaman",
+        "ca daun": "Ca pada Tanaman",
+        "b daun": "B pada Tanaman",
+        "cu daun": "Cu pada Tanaman",
+        "zn daun": "Zn pada Tanaman",
+        "n tanah": "N pada tanah",
+        "p tanah": "P pada tanah",
+        "p tanah tersedia": "P pada tanah",
+        "k tanah": "K pada tanah",
+        "mg tanah": "Mg pada tanah",
+        "ca tanah": "Ca pada tanah",
+    }
+    if norm in mapping:
+        return mapping[norm]
+    m_tanaman = re.match(r"^(n|p|k|mg|ca|b|cu|zn)\s+tanaman$", norm)
+    if m_tanaman:
+        return f"{m_tanaman.group(1).capitalize()} pada Tanaman"
+    return txt
+
+
+def _format_multilabel_summary(pred_bits, atomic_labels):
+    kurang = [
+        _format_atomic_label(lbl)
+        for bit, lbl in zip(pred_bits, atomic_labels)
+        if int(bit) == 1
+    ]
+    return f"Kurang hara: {', '.join(kurang)}" if kurang else "Hara tersedia"
+
+
+def _label_set_from_summary(text):
+    norm = _norm_key(text)
+    if not norm or norm == "hara tersedia":
+        return set()
+    if norm.startswith("kurang hara:"):
+        norm = norm[len("kurang hara:"):].strip()
+    return {t.strip() for t in norm.split(",") if t.strip()}
+
+
+class _ConstantBinaryEstimator:
+    """Wrapper aman jika suatu label atomik bersifat konstan (hanya 1 kelas)."""
+
+    def __init__(self, constant_val):
+        self.constant_val = int(constant_val)
+        self.classes_ = np.array([self.constant_val])
+
+    def predict(self, X):
+        return np.full(len(X), self.constant_val, dtype=int)
+
+    def predict_proba(self, X):
+        p1 = 1.0 if self.constant_val == 1 else 0.0
+        return np.tile(np.array([[1.0 - p1, p1]]), (len(X), 1))
+
+
+def _load_single_estimator(artifact_dir, item, nama_model=""):
+    if item is None:
+        return _ConstantBinaryEstimator(0), None
+    if isinstance(item, dict):
+        const_val = None
+        for k in ("constant", "constant_class", "constant_value", "only_class"):
+            if k in item and item[k] is not None:
+                const_val = int(item[k])
+                break
+        file_ref = _pick_key(item, ("file", "model_file", "path", "filename"))
+        if file_ref:
+            path = _resolve_artifact_path(artifact_dir, file_ref)
+            if path and os.path.isfile(path):
+                if "xgb" in str(nama_model).lower() or path.lower().endswith((".json", ".ubj")):
+                    m = xgb.XGBClassifier()
+                    m.load_model(path)
+                    return m, os.path.basename(path)
+                return joblib.load(path), os.path.basename(path)
+        if const_val is not None:
+            return _ConstantBinaryEstimator(const_val), f"konstan({const_val})"
+        raise FileNotFoundError(f"File model tidak ditemukan dari entri: {item!r}")
+
+    path = _resolve_artifact_path(artifact_dir, item)
+    if not path or not os.path.isfile(path):
+        raise FileNotFoundError(f"File model tidak ditemukan: {item!r}")
+    if "xgb" in str(nama_model).lower() or path.lower().endswith((".json", ".ubj")):
+        m = xgb.XGBClassifier()
+        m.load_model(path)
+        return m, os.path.basename(path)
+    return joblib.load(path), os.path.basename(path)
+
+
+def _order_dict_model_entries(mapping, atomic_labels):
+    if not mapping:
+        return []
+    keys = list(mapping.keys())
+    if all(str(k).strip().isdigit() for k in keys):
+        return [mapping[k] for k in sorted(keys, key=lambda x: int(str(x).strip()))]
+    if atomic_labels:
+        norm_map = {_norm_key(k): v for k, v in mapping.items()}
+        norm_fmt_map = {_norm_key(_format_atomic_label(k)): v for k, v in mapping.items()}
+        ordered = []
+        all_found = True
+        for lbl in atomic_labels:
+            nl = _norm_key(lbl)
+            nf = _norm_key(_format_atomic_label(lbl))
+            if nl in norm_map:
+                ordered.append(norm_map[nl])
+            elif nf in norm_fmt_map:
+                ordered.append(norm_fmt_map[nf])
+            else:
+                all_found = False
+                break
+        if all_found and len(ordered) == len(atomic_labels):
+            return ordered
+    return [mapping[k] for k in keys]
+
+
+def _auto_find_indexed_models(artifact_dir, jenis_key, nama_model, expected_len=None):
+    target_soil = jenis_key.lower()
+    low_name = str(nama_model).lower()
+    if "xgb" in low_name:
+        prefixes = ("xgb", "xgboost")
+        exts = (".json", ".ubj")
+    elif "ada" in low_name:
+        prefixes = ("ada", "adaboost")
+        exts = (".joblib", ".pkl", ".sav")
+    else:
+        return []
+
+    found = []
+    for fname in sorted(os.listdir(artifact_dir)):
+        fpath = os.path.join(artifact_dir, fname)
+        if not os.path.isfile(fpath):
+            continue
+        low = fname.lower()
+        if not low.endswith(exts):
+            continue
+        for pref in prefixes:
+            m = re.match(
+                rf"^{re.escape(pref)}[_\-]{re.escape(target_soil)}[_\-](\d+)\.(json|ubj|joblib|pkl|sav)$",
+                low,
+            )
+            if m:
+                found.append((int(m.group(1)), fname))
+                break
+
+    if not found:
+        return []
+    found.sort(key=lambda pair: pair[0])
+    if expected_len is not None and len(found) != expected_len:
+        return []
+    return [fname for _, fname in found]
+
+
+def _summarize_model_file_label(file_entries):
+    if not file_entries:
+        return "-"
+    if len(file_entries) == 1:
+        return file_entries[0]
+    return f"{file_entries[0]} ... {file_entries[-1]} ({len(file_entries)} file)"
+
+
+def _extract_binary_proba_one(est, raw_arr):
+    arr = np.asarray(raw_arr, dtype=float)
+    classes = list(getattr(est, "classes_", []))
+    if arr.ndim == 2:
+        if arr.shape[1] >= 2:
+            if 1 in classes:
+                return float(arr[0, classes.index(1)])
+            return float(arr[0, 1])
+        if arr.shape[1] == 1:
+            if classes == [1]:
+                return float(arr[0, 0])
+            if classes == [0]:
+                return 0.0
+            return float(arr[0, 0])
+    if arr.ndim == 1:
+        return float(arr[0])
+    return None
+
+
+def _predict_binary_est(est, x_sc):
+    raw_pred = est.predict(x_sc)
+    val = np.asarray(raw_pred).reshape(-1)[0]
+    try:
+        bit = 1 if int(round(float(val))) == 1 else 0
+    except (ValueError, TypeError):
+        bit = 1 if str(val).strip().lower() in ("1", "true", "ya", "kurang") else 0
+
+    p1 = None
+    if hasattr(est, "predict_proba"):
+        try:
+            probs = est.predict_proba(x_sc)
+            p1 = _extract_binary_proba_one(est, probs)
+        except Exception:
+            p1 = None
+    return bit, p1
+
+
+def _predict_multilabel_model(model, x_sc, atomic_labels):
+    n_labels = len(atomic_labels)
+
+    # Kasus 1: list/tuple berisi estimator per label (mis. 9 file xgb_*.json)
+    if isinstance(model, (list, tuple)):
+        bits, prob_ones = [], []
+        for est in model:
+            b, p1 = _predict_binary_est(est, x_sc)
+            bits.append(b)
+            prob_ones.append(p1)
+        return bits, prob_ones
+
+    # Kasus 2: dict wrapper atau mapping label/indeks -> estimator
+    if isinstance(model, dict):
+        inner = _pick_key(model, ("model", "classifier", "estimator", "pipeline"))
+        if inner is not None and not isinstance(inner, (str, int, float, list, tuple)):
+            return _predict_multilabel_model(inner, x_sc, atomic_labels)
+        inner_list = _pick_key(model, ("estimators", "models"))
+        if isinstance(inner_list, (list, tuple)):
+            return _predict_multilabel_model(inner_list, x_sc, atomic_labels)
+        ordered_ests = _order_dict_model_entries(model, atomic_labels)
+        bits, prob_ones = [], []
+        for est in ordered_ests:
+            b, p1 = _predict_binary_est(est, x_sc)
+            bits.append(b)
+            prob_ones.append(p1)
+        return bits, prob_ones
+
+    # Kasus 3: MultiOutputClassifier / ClassifierChain / Pipeline
+    raw_pred = np.asarray(model.predict(x_sc)).reshape(-1)
+    bits = []
+    for v in raw_pred:
+        try:
+            bits.append(1 if int(round(float(v))) == 1 else 0)
+        except (ValueError, TypeError):
+            bits.append(1 if str(v).strip().lower() in ("1", "true", "ya", "kurang") else 0)
+
+    prob_ones = [None] * len(bits)
+    if hasattr(model, "predict_proba"):
+        try:
+            raw_probs = model.predict_proba(x_sc)
+            if isinstance(raw_probs, list):
+                # MultiOutputClassifier mengembalikan list array (satu per target)
+                est_source = model.steps[-1][1] if (hasattr(model, "steps") and model.steps) else model
+                est_list = getattr(est_source, "estimators_", None)
+                prob_ones = []
+                for idx, arr in enumerate(raw_probs):
+                    est_i = est_list[idx] if (est_list is not None and idx < len(est_list)) else None
+                    prob_ones.append(_extract_binary_proba_one(est_i, arr))
+            else:
+                arr = np.asarray(raw_probs, dtype=float)
+                if arr.ndim == 2 and arr.shape[1] == len(bits):
+                    # ClassifierChain mengembalikan ndarray (n_samples, n_outputs)
+                    prob_ones = [float(arr[0, idx]) for idx in range(arr.shape[1])]
+                elif arr.ndim == 2 and arr.shape[1] == 2 and len(bits) == 1:
+                    prob_ones = [float(arr[0, 1])]
+        except Exception:
+            prob_ones = [None] * len(bits)
+
+    if len(bits) != n_labels and n_labels > 0:
+        raise ValueError(
+            f"Jumlah output prediksi ({len(bits)}) tidak sama dengan jumlah atomic_labels ({n_labels})."
+        )
+    return bits, prob_ones
+
+
 @st.cache_resource(show_spinner="Memuat model AI...")
 def load_artifacts(artifact_dir="model_artifacts"):
     if not os.path.isabs(artifact_dir):
@@ -545,6 +837,11 @@ def load_artifacts(artifact_dir="model_artifacts"):
     avail_files = sorted(os.listdir(artifact_dir))
     all_jenis_keys = [str(k).strip().upper() for k in meta["tanah"].keys()]
 
+    tahun_referensi = int(meta.get("tahun_referensi", TAHUN_REFERENSI))
+    batas_umur_muda = float(meta.get("batas_umur_muda", BATAS_UMUR_MUDA_DEFAULT))
+    tipe_model_root = str(meta.get("tipe_model", "")).strip()
+    root_atomic_labels = _parse_atomic_labels(meta.get("atomic_labels"))
+
     scaler_keys = ("scaler_file", "scaler", "scaler_path", "preprocessor_file")
     le_keys = (
         "label_encoder_file",
@@ -560,11 +857,24 @@ def load_artifacts(artifact_dir="model_artifacts"):
     scaler_pattern = r"(^|[_\-.])(robust[_\-]?scaler|scaler|preprocessor)([_\-.]|$)"
     le_pattern = r"(^|[_\-.])(label[_\-]?encoder|encoder|le)([_\-.]|$)"
 
-    bundle = {"meta": meta, "tanah": {}, "artifact_dir": artifact_dir}
+    bundle = {
+        "meta": meta,
+        "tanah": {},
+        "artifact_dir": artifact_dir,
+        "tahun_referensi": tahun_referensi,
+        "batas_umur_muda": batas_umur_muda,
+        "tipe_model": tipe_model_root,
+        "atomic_labels": root_atomic_labels,
+    }
+
     for jenis, info in meta["tanah"].items():
         jenis_key = str(jenis).strip().upper()
         if not isinstance(info, dict):
             raise ValueError(f"Struktur metadata untuk tanah '{jenis_key}' tidak valid.")
+
+        atomic_labels = _parse_atomic_labels(info.get("atomic_labels")) or root_atomic_labels
+        tipe_lower = (str(info.get("tipe_model", tipe_model_root)) or "").lower()
+        is_multilabel_hint = bool(atomic_labels) or ("multi" in tipe_lower) or ("binary" in tipe_lower)
 
         scaler_raw = _pick_key(info, scaler_keys) or _pick_key(meta, scaler_keys)
         scaler_path = _resolve_artifact_path(artifact_dir, scaler_raw) if scaler_raw else None
@@ -578,23 +888,27 @@ def load_artifacts(artifact_dir="model_artifacts"):
                 f"(nilai metadata: {scaler_raw!r}). "
                 f"Key tanah: {list(info.keys())} | Isi folder: {avail_files}"
             )
+        scaler = joblib.load(scaler_path)
 
+        # Label encoder hanya wajib untuk mode single-label (bukan multi-label/atomic_labels)
         le_raw = _pick_key(info, le_keys) or _pick_key(meta, le_keys)
         le_path = _resolve_artifact_path(artifact_dir, le_raw) if le_raw else None
-        if not le_path or not os.path.isfile(le_path):
+        if (not le_path or not os.path.isfile(le_path)) and not is_multilabel_hint:
             detected_le = _auto_find_file(artifact_dir, jenis_key, all_jenis_keys, le_pattern)
             if detected_le:
                 le_path = detected_le
-        if not le_path or not os.path.isfile(le_path):
+
+        le = None
+        if le_path and os.path.isfile(le_path):
+            le = joblib.load(le_path)
+
+        if le is None and not is_multilabel_hint:
             raise FileNotFoundError(
-                f"File label encoder untuk tanah '{jenis_key}' tidak ditemukan "
-                f"(nilai metadata: {le_raw!r}). "
-                f"Key tanah: {list(info.keys())} | Key root: {list(meta.keys())} | "
-                f"Isi folder: {avail_files}"
+                f"Tidak ditemukan 'label_encoder' maupun 'atomic_labels' untuk tanah '{jenis_key}'. "
+                f"Key tanah: {list(info.keys())} | Key root: {list(meta.keys())} | Isi folder: {avail_files}"
             )
 
-        scaler = joblib.load(scaler_path)
-        le = joblib.load(le_path)
+        mode = "multilabel" if (is_multilabel_hint and le is None) else "singlelabel"
 
         raw_models = _pick_key(info, ("models", "model_files"))
         if not isinstance(raw_models, dict) or not raw_models:
@@ -606,33 +920,156 @@ def load_artifacts(artifact_dir="model_artifacts"):
         models = {}
         model_info = {}
         for nama_model, m_info in raw_models.items():
-            if isinstance(m_info, str):
-                raw_model_file = m_info
-                meta_model_clean = {"file": os.path.basename(m_info.replace("\\", "/"))}
+            loaded_obj = None
+            file_labels = []
+            meta_model_clean = {}
+
+            if isinstance(m_info, list):
+                est_list = []
+                for entry in m_info:
+                    est, fl = _load_single_estimator(artifact_dir, entry, nama_model)
+                    est_list.append(est)
+                    if fl:
+                        file_labels.append(fl)
+                loaded_obj = est_list
+                meta_model_clean = {"file": _summarize_model_file_label(file_labels)}
+
+            elif isinstance(m_info, str):
+                loaded_obj, fl = _load_single_estimator(artifact_dir, m_info, nama_model)
+                file_labels = [fl] if fl else []
+                meta_model_clean = {"file": _summarize_model_file_label(file_labels)}
+
             elif isinstance(m_info, dict):
-                raw_model_file = _pick_key(m_info, ("file", "model_file", "path", "filename"))
                 meta_model_clean = dict(m_info)
-                if raw_model_file and "file" not in meta_model_clean:
-                    meta_model_clean["file"] = os.path.basename(str(raw_model_file).replace("\\", "/"))
+                multi_ref = _pick_key(
+                    m_info,
+                    (
+                        "files",
+                        "model_files",
+                        "estimator_files",
+                        "estimators",
+                        "label_files",
+                        "per_label_files",
+                        "paths",
+                        "model_paths",
+                    ),
+                )
+                single_ref = _pick_key(m_info, ("file", "model_file", "path", "filename"))
+                prefix_ref = _pick_key(m_info, ("file_prefix", "prefix"))
+
+                if isinstance(multi_ref, list):
+                    est_list = []
+                    for entry in multi_ref:
+                        est, fl = _load_single_estimator(artifact_dir, entry, nama_model)
+                        est_list.append(est)
+                        if fl:
+                            file_labels.append(fl)
+                    loaded_obj = est_list
+
+                elif isinstance(multi_ref, dict):
+                    ordered_entries = _order_dict_model_entries(multi_ref, atomic_labels)
+                    est_list = []
+                    for entry in ordered_entries:
+                        est, fl = _load_single_estimator(artifact_dir, entry, nama_model)
+                        est_list.append(est)
+                        if fl:
+                            file_labels.append(fl)
+                    loaded_obj = est_list
+
+                elif isinstance(single_ref, list):
+                    est_list = []
+                    for entry in single_ref:
+                        est, fl = _load_single_estimator(artifact_dir, entry, nama_model)
+                        est_list.append(est)
+                        if fl:
+                            file_labels.append(fl)
+                    loaded_obj = est_list
+
+                elif isinstance(single_ref, str):
+                    p_try = _resolve_artifact_path(artifact_dir, single_ref)
+                    if p_try and os.path.isfile(p_try):
+                        loaded_obj, fl = _load_single_estimator(artifact_dir, p_try, nama_model)
+                        file_labels = [fl] if fl else []
+
+                elif isinstance(prefix_ref, str):
+                    pref_norm = os.path.basename(prefix_ref.replace("\\", "/")).lower()
+                    matched = []
+                    for fname in sorted(os.listdir(artifact_dir)):
+                        fpath = os.path.join(artifact_dir, fname)
+                        if not os.path.isfile(fpath):
+                            continue
+                        low = fname.lower()
+                        if low.startswith(pref_norm) and low.endswith((".json", ".ubj", ".joblib", ".pkl", ".sav")):
+                            m_idx = re.search(r"(\d+)\.(json|ubj|joblib|pkl|sav)$", low)
+                            sort_key = int(m_idx.group(1)) if m_idx else 999999
+                            matched.append((sort_key, fname))
+                    matched.sort(key=lambda pair: pair[0])
+                    if matched:
+                        est_list = []
+                        for _, fname in matched:
+                            est, fl = _load_single_estimator(artifact_dir, fname, nama_model)
+                            est_list.append(est)
+                            if fl:
+                                file_labels.append(fl)
+                        loaded_obj = est_list
+
+                # Fallback 1: dict langsung memetakan indeks/label -> nama file model
+                if loaded_obj is None:
+                    dict_file_candidates = {
+                        k: v
+                        for k, v in m_info.items()
+                        if isinstance(v, str) and v.lower().endswith((".json", ".ubj", ".joblib", ".pkl", ".sav"))
+                    }
+                    if len(dict_file_candidates) >= 2:
+                        ordered_entries = _order_dict_model_entries(dict_file_candidates, atomic_labels)
+                        est_list = []
+                        for entry in ordered_entries:
+                            est, fl = _load_single_estimator(artifact_dir, entry, nama_model)
+                            est_list.append(est)
+                            if fl:
+                                file_labels.append(fl)
+                        loaded_obj = est_list
+
+                # Fallback 2: auto-detect file terindeks (mis. xgb_gambut_0..8.json) atau ada_gambut.joblib
+                if loaded_obj is None:
+                    indexed = _auto_find_indexed_models(
+                        artifact_dir,
+                        jenis_key,
+                        nama_model,
+                        expected_len=len(atomic_labels) if atomic_labels else None,
+                    )
+                    if indexed:
+                        est_list = []
+                        for fname in indexed:
+                            est, fl = _load_single_estimator(artifact_dir, fname, nama_model)
+                            est_list.append(est)
+                            if fl:
+                                file_labels.append(fl)
+                        loaded_obj = est_list
+                    elif "ada" in str(nama_model).lower():
+                        ada_single = _auto_find_file(
+                            artifact_dir,
+                            jenis_key,
+                            all_jenis_keys,
+                            r"(^|[_\-.])(ada|adaboost)([_\-.]|$)",
+                            allowed_exts=(".joblib", ".pkl", ".sav"),
+                        )
+                        if ada_single:
+                            loaded_obj, fl = _load_single_estimator(artifact_dir, ada_single, nama_model)
+                            file_labels = [fl] if fl else []
+
+                if loaded_obj is None:
+                    raise FileNotFoundError(
+                        f"File model '{nama_model}' untuk tanah '{jenis_key}' tidak ditemukan "
+                        f"(isi metadata model: {m_info!r}). Isi folder: {avail_files}"
+                    )
+                meta_model_clean["file"] = _summarize_model_file_label(file_labels)
             else:
                 raise ValueError(
                     f"Format metadata model '{nama_model}' untuk tanah '{jenis_key}' tidak valid."
                 )
 
-            path = _resolve_artifact_path(artifact_dir, raw_model_file) if raw_model_file else None
-            if not path or not os.path.isfile(path):
-                raise FileNotFoundError(
-                    f"File model '{nama_model}' untuk tanah '{jenis_key}' tidak ditemukan "
-                    f"(nilai metadata: {raw_model_file!r}). Isi folder: {avail_files}"
-                )
-
-            if str(nama_model).lower() == "xgboost" or path.lower().endswith((".json", ".ubj")):
-                m = xgb.XGBClassifier()
-                m.load_model(path)
-            else:
-                m = joblib.load(path)
-
-            models[nama_model] = m
+            models[nama_model] = loaded_obj
             model_info[nama_model] = meta_model_clean
 
         if not models:
@@ -650,7 +1087,9 @@ def load_artifacts(artifact_dir="model_artifacts"):
             best_model = next(iter(models))
 
         bundle["tanah"][jenis_key] = {
+            "mode": mode,
             "features": list(features_raw),
+            "atomic_labels": atomic_labels,
             "scaler": scaler,
             "le": le,
             "models": models,
@@ -671,7 +1110,9 @@ def prediksi_status_hara(data_blok, bundle, pilih_model=None):
     if nama_model not in t["models"]:
         raise ValueError(f"Model '{nama_model}' tidak tersedia untuk tanah {jenis}.")
 
-    row_full = lengkapi_fitur_blok(data_blok)
+    tahun_ref = bundle.get("tahun_referensi", TAHUN_REFERENSI)
+    batas_muda = bundle.get("batas_umur_muda", BATAS_UMUR_MUDA_DEFAULT)
+    row_full = lengkapi_fitur_blok(data_blok, tahun_ref=tahun_ref, batas_umur_muda=batas_muda)
     x_in = pd.DataFrame([{col: row_full.get(col, np.nan) for col in t["features"]}])
     x_in = x_in.apply(pd.to_numeric, errors="coerce")
 
@@ -683,6 +1124,31 @@ def prediksi_status_hara(data_blok, bundle, pilih_model=None):
 
     x_sc = pd.DataFrame(t["scaler"].transform(x_in), columns=t["features"])
     model = t["models"][nama_model]
+
+    if t["mode"] == "multilabel":
+        atomic_labels = t["atomic_labels"]
+        pred_bits, prob_ones = _predict_multilabel_model(model, x_sc, atomic_labels)
+        pred_label = _format_multilabel_summary(pred_bits, atomic_labels)
+
+        proba_info = None
+        if prob_ones and any(p is not None for p in prob_ones):
+            rows_p = []
+            for bit, lbl, p1 in zip(pred_bits, atomic_labels, prob_ones):
+                rows_p.append(
+                    {
+                        "Status Hara": _format_atomic_label(lbl),
+                        "Prediksi": "Kurang" if int(bit) == 1 else "Cukup",
+                        "Probabilitas (%)": np.nan if p1 is None else round(float(p1) * 100.0, 2),
+                    }
+                )
+            proba_info = (
+                pd.DataFrame(rows_p)
+                .sort_values("Probabilitas (%)", ascending=False, na_position="last")
+                .reset_index(drop=True)
+            )
+        return pred_label, nama_model, row_full, proba_info
+
+    # Mode legacy single-label (jika suatu saat memakai label_encoder)
     raw_pred = model.predict(x_sc)
     pred_enc = int(np.asarray(raw_pred).flatten()[0])
     pred_label = " ".join(str(t["le"].inverse_transform([pred_enc])[0]).split())
@@ -753,6 +1219,9 @@ try:
 except Exception as exc:
     artifact_error = str(exc)
 
+TAHUN_REF_AKTIF = bundle["tahun_referensi"] if bundle is not None else TAHUN_REFERENSI
+BATAS_MUDA_AKTIF = bundle["batas_umur_muda"] if bundle is not None else BATAS_UMUR_MUDA_DEFAULT
+
 with st.sidebar:
     st.markdown("### NutriPalm Smart")
     st.caption("Klasifikasi Status Hara & Rekomendasi Dosis Pupuk Kelapa Sawit")
@@ -773,7 +1242,10 @@ with st.sidebar:
     if bundle is not None:
         st.success("Artefak model aktif")
         for j_key, j_val in bundle["tanah"].items():
-            st.caption(f"**{j_key}**: {len(j_val['features'])} fitur | Terbaik: {j_val['best_model']}")
+            mode_txt = "Multi-label" if j_val["mode"] == "multilabel" else "Single-label"
+            st.caption(
+                f"**{j_key}**: {len(j_val['features'])} fitur | {mode_txt} | Terbaik: {j_val['best_model']}"
+            )
     else:
         st.error("Gagal memuat model_artifacts")
 
@@ -806,11 +1278,22 @@ def render_beranda():
 
     st.space("small")
 
+    fitur_summary = "14 / 12"
+    if bundle is not None and "GAMBUT" in bundle["tanah"] and "MINERAL" in bundle["tanah"]:
+        fitur_summary = (
+            f"{len(bundle['tanah']['GAMBUT']['features'])} / {len(bundle['tanah']['MINERAL']['features'])}"
+        )
+
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Jenis Lahan", "2 Tipe", "Gambut & Mineral", border=True)
-    m2.metric("Fitur Input Model", "14 / 12", "Gambut / Mineral", border=True)
+    m2.metric("Fitur Input Model", fitur_summary, "Gambut / Mineral", border=True)
     m3.metric("Formula Dosis Excel", "10 Pupuk", "Tunggal (6) & Majemuk (4)", border=True)
-    m4.metric("Tahun Referensi", str(TAHUN_REFERENSI), "Muda < 6 thn | Dewasa ≥ 6 thn", border=True)
+    m4.metric(
+        "Tahun Referensi",
+        str(TAHUN_REF_AKTIF),
+        f"Muda < {BATAS_MUDA_AKTIF:g} thn | Dewasa ≥ {BATAS_MUDA_AKTIF:g} thn",
+        border=True,
+    )
 
     st.subheader("Cakupan Perhitungan yang Sudah Diselaraskan dengan Excel")
     c1, c2 = st.columns(2)
@@ -818,8 +1301,8 @@ def render_beranda():
         with st.container(border=True):
             st.markdown("#### Kategori Status Hara & Kesimpulan (`X:AK`)")
             st.markdown(
-                """
-- **8 unsur daun (`X:AE`):** `N`, `P`, `K`, `Mg`, `Ca` dibedakan menurut umur `< 6` vs `≥ 6` tahun; `B`, `Cu`, `Zn` tanpa pembagian umur.
+                f"""
+- **8 unsur daun (`X:AE`):** `N`, `P`, `K`, `Mg`, `Ca` dibedakan menurut umur `< {BATAS_MUDA_AKTIF:g}` vs `≥ {BATAS_MUDA_AKTIF:g}` tahun; `B`, `Cu`, `Zn` tanpa pembagian umur.
 - **5 unsur tanah (`AF:AJ`):** `N`, `P Tersedia`, `K`, `Mg`, `Ca`.
 - **Kesimpulan rule-based (`AK`):** mengevaluasi `N, P, K, Mg, Ca, B` daun dan `N, P, K` tanah (`Defisiensi`/`Sangat Rendah`/`Rendah`), ditampilkan berdampingan dengan prediksi model AI.
                 """
@@ -898,7 +1381,13 @@ def render_analisis():
         with b1:
             kode_blok = st.text_input("Nama / Kode Blok", value="Blok A1")
         with b2:
-            tahun_tanam = st.number_input("Tahun Tanam (C)", min_value=1980, max_value=TAHUN_REFERENSI, value=2016, step=1)
+            tahun_tanam = st.number_input(
+                "Tahun Tanam (C)",
+                min_value=1980,
+                max_value=max(TAHUN_REFERENSI, TAHUN_REF_AKTIF),
+                value=min(2016, TAHUN_REF_AKTIF),
+                step=1,
+            )
         with b3:
             luas_ha = st.number_input("Luas Blok (Ha) (E)", min_value=0.01, value=15.0, step=0.5, format="%.2f")
         with b4:
@@ -986,11 +1475,16 @@ def render_analisis():
             pred_label, model_dipakai, _, proba_df = prediksi_status_hara(
                 data_blok, bundle, pilih_model=pilih_model
             )
-            calc = hitung_kesimpulan_dan_dosis_excel(data_excel, tahun_ref=TAHUN_REFERENSI)
+            calc = hitung_kesimpulan_dan_dosis_excel(
+                data_excel,
+                tahun_ref=TAHUN_REF_AKTIF,
+                batas_umur_muda=BATAS_MUDA_AKTIF,
+            )
 
             st.session_state["last_result"] = {
                 "kode_blok": kode_blok,
                 "jenis_tanah": jenis_tanah,
+                "model_mode": info_tanah["mode"],
                 "pred_label": pred_label,
                 "model_dipakai": model_dipakai,
                 "luas_ha": luas_ha,
@@ -1022,9 +1516,15 @@ def render_analisis():
         ak_esc = html.escape(calc["kesimpulan_ak"])
         model_esc = html.escape(res["model_dipakai"])
         tanah_esc = html.escape(res["jenis_tanah"])
+
+        if res.get("model_mode") == "multilabel":
+            selaras = _label_set_from_summary(res["pred_label"]) == _label_set_from_summary(calc["kesimpulan_ak"])
+        else:
+            selaras = _norm_key(res["pred_label"]) == _norm_key(calc["kesimpulan_ak"])
+
         cocok_badge = (
             "Selaras dengan rumus Excel"
-            if _norm_key(res["pred_label"]) == _norm_key(calc["kesimpulan_ak"])
+            if selaras
             else "Berbeda dari rumus Excel (cek detail kategori di bawah)"
         )
 
@@ -1044,9 +1544,9 @@ def render_analisis():
             unsafe_allow_html=True,
         )
 
-        fase_txt = "Muda (< 6 thn)" if calc["is_young"] else "Dewasa (≥ 6 thn)"
+        fase_txt = f"Muda (< {BATAS_MUDA_AKTIF:g} thn)" if calc["is_young"] else f"Dewasa (≥ {BATAS_MUDA_AKTIF:g} thn)"
         k_a, k_b, k_c, k_d = st.columns(4)
-        k_a.metric("Umur Tanaman (D)", f"{calc['umur']:.0f} thn", f"{fase_txt} | Ref {TAHUN_REFERENSI}", border=True)
+        k_a.metric("Umur Tanaman (D)", f"{calc['umur']:.0f} thn", f"{fase_txt} | Ref {TAHUN_REF_AKTIF}", border=True)
         k_b.metric("SPH (G)", f"{calc['sph']:.2f}", f"{res['jumlah_pokok']:,} pokok / {res['luas_ha']:.2f} Ha", border=True)
         k_c.metric("History Produksi (AL)", f"{calc['hist_produksi']:,.2f} ton", f"Yield {res['history_yield']:.2f} ton/Ha", border=True)
         k_d.metric("Target Produksi (AO)", f"{calc['target_produksi']:,.2f} ton", f"Target Yield (AP): {calc['target_yield']:.2f}", border=True)
@@ -1075,17 +1575,28 @@ def render_analisis():
             "berbasis pola data sumber. Validasi dengan standar agronomi internal kebun sebelum aplikasi lapangan."
         )
 
-        if res["proba_df"] is not None:
-            st.markdown("#### Probabilitas Kelas Prediksi Model AI")
-            col_pr1, col_pr2 = st.columns([1.1, 1.4])
+        if res["proba_df"] is not None and not res["proba_df"].empty:
+            if res.get("model_mode") == "multilabel":
+                st.markdown("#### Probabilitas Kekurangan Hara per Label Atomik (Multi-Label)")
+                st.caption(
+                    "Setiap bar menunjukkan probabilitas independen bahwa unsur tersebut berstatus kurang/rendah "
+                    "(nilai antar unsur tidak harus berjumlah 100%)."
+                )
+            else:
+                st.markdown("#### Probabilitas Kelas Prediksi Model AI")
+
+            col_pr1, col_pr2 = st.columns([1.15, 1.35])
             with col_pr1:
                 st.dataframe(res["proba_df"], width="stretch", hide_index=True)
             with col_pr2:
-                st.bar_chart(res["proba_df"].set_index("Status Hara")["Probabilitas (%)"])
+                chart_df = res["proba_df"].dropna(subset=["Probabilitas (%)"])
+                if not chart_df.empty:
+                    st.bar_chart(chart_df.set_index("Status Hara")["Probabilitas (%)"])
 
         export_row = {
             "Kode Blok": res["kode_blok"],
             "Jenis Tanah": res["jenis_tanah"],
+            "Mode Prediksi": res.get("model_mode", "-"),
             "Model AI": res["model_dipakai"],
             "Prediksi Status Hara (AI)": res["pred_label"],
             "Kesimpulan Status Hara (Excel AK)": calc["kesimpulan_ak"],
@@ -1143,11 +1654,35 @@ def render_panduan():
         st.error(f"Gagal membaca metadata.json: {artifact_error}")
         return
 
+    meta = bundle["meta"]
+    with st.container(border=True):
+        st.markdown("### Ringkasan Konfigurasi Metadata")
+        p1, p2, p3, p4 = st.columns(4)
+        p1.metric("Tipe Model", str(bundle.get("tipe_model") or "-"), border=True)
+        p2.metric("Tahun Referensi", str(bundle.get("tahun_referensi", TAHUN_REFERENSI)), border=True)
+        p3.metric("Batas Umur Muda", f"< {bundle.get('batas_umur_muda', BATAS_UMUR_MUDA_DEFAULT):g} thn", border=True)
+        p4.metric("Kriteria Terbaik", str(meta.get("kriteria_model_terbaik", "-")), border=True)
+
+        if bundle.get("atomic_labels"):
+            st.markdown(f"**Target Multi-Label (`atomic_labels`, {len(bundle['atomic_labels'])} label):**")
+            label_chips = "".join(
+                f"<span class='info-chip'>{html.escape(_format_atomic_label(lbl))}</span>"
+                for lbl in bundle["atomic_labels"]
+            )
+            st.markdown(label_chips, unsafe_allow_html=True)
+
+        versions = meta.get("versions")
+        if isinstance(versions, dict) and versions:
+            st.markdown("**Versi Pustaka saat Training (`versions`):**")
+            ver_df = pd.DataFrame([{"Library": k, "Versi": str(v)} for k, v in versions.items()])
+            st.dataframe(ver_df, width="stretch", hide_index=True)
+
     for jenis_key, info in bundle["tanah"].items():
         with st.container(border=True):
             st.markdown(f"### Tanah `{jenis_key}`")
+            mode_label = "Multi-label" if info["mode"] == "multilabel" else "Single-label"
             st.markdown(
-                f"Model terbaik: **`{info['best_model']}`** | Jumlah fitur: **`{len(info['features'])}`**"
+                f"Mode: **`{mode_label}`** | Model terbaik: **`{info['best_model']}`** | Jumlah fitur: **`{len(info['features'])}`**"
             )
             chips = "".join(f"<span class='info-chip'>{html.escape(str(f))}</span>" for f in info["features"])
             st.markdown(chips, unsafe_allow_html=True)
@@ -1156,8 +1691,14 @@ def render_panduan():
             for nama_m, m_meta in info["model_info"].items():
                 baris = {"Model": nama_m, "File": m_meta.get("file", "-")}
                 for k, v in m_meta.items():
-                    if k != "file" and isinstance(v, (int, float, str, bool)):
+                    if k == "file":
+                        continue
+                    if isinstance(v, (int, float, str, bool)):
                         baris[k] = v
+                    elif isinstance(v, dict):
+                        for sk, sv in v.items():
+                            if isinstance(sv, (int, float, str, bool)):
+                                baris[f"{k}.{sk}"] = sv
                 rows_m.append(baris)
             if rows_m:
                 st.dataframe(pd.DataFrame(rows_m), width="stretch", hide_index=True)
