@@ -2,6 +2,7 @@ import html
 import json
 import math
 import os
+import re
 import joblib
 import numpy as np
 import pandas as pd
@@ -459,11 +460,76 @@ def hitung_kesimpulan_dan_dosis_excel(data_blok, tahun_ref=TAHUN_REFERENSI):
     }
 
 
-# =============================================================================
-# PEMUATAN ARTEFAK MODEL & INFERENSI
-# =============================================================================
+def _pick_key(mapping, candidates):
+    if not isinstance(mapping, dict):
+        return None
+    for cand in candidates:
+        if cand in mapping and mapping[cand] not in (None, "", [], {}):
+            return mapping[cand]
+    lower_map = {str(k).strip().lower(): v for k, v in mapping.items()}
+    for cand in candidates:
+        val = lower_map.get(cand.lower())
+        if val not in (None, "", [], {}):
+            return val
+    return None
+
+
+def _resolve_artifact_path(artifact_dir, raw_path):
+    if not raw_path:
+        return None
+    normalized = str(raw_path).strip().replace("\\", "/")
+    candidates = [
+        normalized if os.path.isabs(normalized) else os.path.join(artifact_dir, normalized),
+        os.path.join(artifact_dir, os.path.basename(normalized)),
+    ]
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    target_name = os.path.basename(normalized).lower()
+    if os.path.isdir(artifact_dir):
+        for fname in os.listdir(artifact_dir):
+            if fname.lower() == target_name:
+                full = os.path.join(artifact_dir, fname)
+                if os.path.isfile(full):
+                    return full
+    return candidates[0]
+
+
+def _auto_find_file(artifact_dir, jenis_key, all_jenis_keys, pattern, allowed_exts=(".joblib", ".pkl", ".sav")):
+    if not os.path.isdir(artifact_dir):
+        return None
+    target_soil = jenis_key.lower()
+    other_soils = [j.lower() for j in all_jenis_keys if j.lower() != target_soil]
+    exact_soil_matches = []
+    shared_matches = []
+    for fname in sorted(os.listdir(artifact_dir)):
+        fpath = os.path.join(artifact_dir, fname)
+        if not os.path.isfile(fpath):
+            continue
+        low = fname.lower()
+        if not low.endswith(allowed_exts):
+            continue
+        if not re.search(pattern, low):
+            continue
+        if target_soil in low:
+            exact_soil_matches.append(fpath)
+        elif not any(other in low for other in other_soils):
+            shared_matches.append(fpath)
+    if len(exact_soil_matches) == 1:
+        return exact_soil_matches[0]
+    if not exact_soil_matches and len(shared_matches) == 1:
+        return shared_matches[0]
+    return None
+
+
 @st.cache_resource(show_spinner="Memuat model AI...")
 def load_artifacts(artifact_dir="model_artifacts"):
+    if not os.path.isabs(artifact_dir):
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        candidate_dir = os.path.join(base_dir, artifact_dir)
+        if os.path.isdir(candidate_dir):
+            artifact_dir = candidate_dir
+
     meta_path = os.path.join(artifact_dir, "metadata.json")
     if not os.path.isfile(meta_path):
         raise FileNotFoundError(f"File metadata.json tidak ditemukan di folder: {artifact_dir}")
@@ -471,43 +537,125 @@ def load_artifacts(artifact_dir="model_artifacts"):
     with open(meta_path, "r", encoding="utf-8") as f:
         meta = json.load(f)
 
+    if "tanah" not in meta or not isinstance(meta["tanah"], dict):
+        raise KeyError(
+            f"Key 'tanah' tidak ditemukan di metadata.json. Key yang tersedia: {list(meta.keys())}"
+        )
+
+    avail_files = sorted(os.listdir(artifact_dir))
+    all_jenis_keys = [str(k).strip().upper() for k in meta["tanah"].keys()]
+
+    scaler_keys = ("scaler_file", "scaler", "scaler_path", "preprocessor_file")
+    le_keys = (
+        "label_encoder_file",
+        "le_file",
+        "encoder_file",
+        "label_encoder",
+        "le",
+        "encoder",
+        "label_encoder_path",
+        "le_path",
+        "target_encoder_file",
+    )
+    scaler_pattern = r"(^|[_\-.])(robust[_\-]?scaler|scaler|preprocessor)([_\-.]|$)"
+    le_pattern = r"(^|[_\-.])(label[_\-]?encoder|encoder|le)([_\-.]|$)"
+
     bundle = {"meta": meta, "tanah": {}, "artifact_dir": artifact_dir}
     for jenis, info in meta["tanah"].items():
         jenis_key = str(jenis).strip().upper()
-        scaler_path = os.path.join(artifact_dir, info["scaler_file"])
-        le_path = os.path.join(artifact_dir, info["label_encoder_file"])
+        if not isinstance(info, dict):
+            raise ValueError(f"Struktur metadata untuk tanah '{jenis_key}' tidak valid.")
 
-        if not os.path.isfile(scaler_path):
-            raise FileNotFoundError(f"File scaler tidak ditemukan: {scaler_path}")
-        if not os.path.isfile(le_path):
-            raise FileNotFoundError(f"File label encoder tidak ditemukan: {le_path}")
+        scaler_raw = _pick_key(info, scaler_keys) or _pick_key(meta, scaler_keys)
+        scaler_path = _resolve_artifact_path(artifact_dir, scaler_raw) if scaler_raw else None
+        if not scaler_path or not os.path.isfile(scaler_path):
+            detected_scaler = _auto_find_file(artifact_dir, jenis_key, all_jenis_keys, scaler_pattern)
+            if detected_scaler:
+                scaler_path = detected_scaler
+        if not scaler_path or not os.path.isfile(scaler_path):
+            raise FileNotFoundError(
+                f"File scaler untuk tanah '{jenis_key}' tidak ditemukan "
+                f"(nilai metadata: {scaler_raw!r}). "
+                f"Key tanah: {list(info.keys())} | Isi folder: {avail_files}"
+            )
+
+        le_raw = _pick_key(info, le_keys) or _pick_key(meta, le_keys)
+        le_path = _resolve_artifact_path(artifact_dir, le_raw) if le_raw else None
+        if not le_path or not os.path.isfile(le_path):
+            detected_le = _auto_find_file(artifact_dir, jenis_key, all_jenis_keys, le_pattern)
+            if detected_le:
+                le_path = detected_le
+        if not le_path or not os.path.isfile(le_path):
+            raise FileNotFoundError(
+                f"File label encoder untuk tanah '{jenis_key}' tidak ditemukan "
+                f"(nilai metadata: {le_raw!r}). "
+                f"Key tanah: {list(info.keys())} | Key root: {list(meta.keys())} | "
+                f"Isi folder: {avail_files}"
+            )
 
         scaler = joblib.load(scaler_path)
         le = joblib.load(le_path)
 
+        raw_models = _pick_key(info, ("models", "model_files"))
+        if not isinstance(raw_models, dict) or not raw_models:
+            raise KeyError(
+                f"Daftar 'models' untuk tanah '{jenis_key}' tidak ditemukan atau kosong. "
+                f"Key tanah: {list(info.keys())}"
+            )
+
         models = {}
         model_info = {}
-        for nama_model, m_info in info["models"].items():
-            path = os.path.join(artifact_dir, m_info["file"])
-            if not os.path.isfile(path):
-                raise FileNotFoundError(f"File model '{nama_model}' tidak ditemukan: {path}")
+        for nama_model, m_info in raw_models.items():
+            if isinstance(m_info, str):
+                raw_model_file = m_info
+                meta_model_clean = {"file": os.path.basename(m_info.replace("\\", "/"))}
+            elif isinstance(m_info, dict):
+                raw_model_file = _pick_key(m_info, ("file", "model_file", "path", "filename"))
+                meta_model_clean = dict(m_info)
+                if raw_model_file and "file" not in meta_model_clean:
+                    meta_model_clean["file"] = os.path.basename(str(raw_model_file).replace("\\", "/"))
+            else:
+                raise ValueError(
+                    f"Format metadata model '{nama_model}' untuk tanah '{jenis_key}' tidak valid."
+                )
 
-            if nama_model.lower() == "xgboost" or path.lower().endswith((".json", ".ubj")):
+            path = _resolve_artifact_path(artifact_dir, raw_model_file) if raw_model_file else None
+            if not path or not os.path.isfile(path):
+                raise FileNotFoundError(
+                    f"File model '{nama_model}' untuk tanah '{jenis_key}' tidak ditemukan "
+                    f"(nilai metadata: {raw_model_file!r}). Isi folder: {avail_files}"
+                )
+
+            if str(nama_model).lower() == "xgboost" or path.lower().endswith((".json", ".ubj")):
                 m = xgb.XGBClassifier()
                 m.load_model(path)
             else:
                 m = joblib.load(path)
 
             models[nama_model] = m
-            model_info[nama_model] = m_info
+            model_info[nama_model] = meta_model_clean
+
+        if not models:
+            raise ValueError(f"Tidak ada model yang berhasil dimuat untuk tanah '{jenis_key}'.")
+
+        features_raw = _pick_key(info, ("features", "feature_names", "feature_cols", "selected_features"))
+        if not features_raw:
+            raise KeyError(
+                f"Daftar fitur untuk tanah '{jenis_key}' tidak ditemukan. "
+                f"Key tanah: {list(info.keys())}"
+            )
+
+        best_model = _pick_key(info, ("best_model", "best_model_name", "best"))
+        if not best_model or best_model not in models:
+            best_model = next(iter(models))
 
         bundle["tanah"][jenis_key] = {
-            "features": list(info["features"]),
+            "features": list(features_raw),
             "scaler": scaler,
             "le": le,
             "models": models,
             "model_info": model_info,
-            "best_model": info["best_model"],
+            "best_model": best_model,
         }
     return bundle
 
